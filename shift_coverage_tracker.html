@@ -527,6 +527,7 @@ tbody tr:active td { background: #c8daf5 !important; }
       </label>
       <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
         <button class="btn-primary" onclick="syncPull()" style="font-size:12px">⬇ Pull now</button>
+        <button class="btn-success" onclick="syncPush()" id="syncPushBtn" title="Save all current changes (including weekly history) to the cloud" style="font-size:12px">⬆ Push now</button>
         <button class="btn-light"   onclick="saveSyncURL()" style="font-size:12px">💾 Save URL</button>
       </div>
       <div style="display:flex;gap:16px;margin-top:10px;flex-wrap:wrap;align-items:center">
@@ -589,6 +590,7 @@ tbody tr:active td { background: #c8daf5 !important; }
       <button class="mm-tab" onclick="switchManageTab('shifts',this)">⏰ Shifts</button>
       <button class="mm-tab" onclick="switchManageTab('locations',this)">📍 Locations</button>
     </div>
+    <div id="manageHistoryBanner" style="display:none;background:#fff8e1;border-bottom:1px solid #f0d98a;color:#7d6608;font-size:12px;padding:7px 14px"></div>
     <div class="mm-body">
 
       <!-- Tab: Resources -->
@@ -1005,9 +1007,21 @@ function loadData() {
 }
 function saveData(d) { localStorage.setItem(LS_DATA, JSON.stringify(d)); showSavedToast(); autoSyncPushIfEnabled(); }
 
-// Stamp a snapshot of current resources into the given month's data (Option A)
-function stampMonthSnapshot(ym) {
-  if (!allData[ym]) allData[ym] = {};
+// ── Weekly snapshots ─────────────────────────────────────────────
+// History is kept per week (Mon–Sun). A snapshot of the resource list (shift, TZ, location,
+// off days) is stored under allData[<month of the Monday>]._weekSnaps[<Monday YYYY-MM-DD>].
+// Past weeks are frozen; edits only re-stamp the current week, and future weeks follow the live list.
+function pad2(n) { return String(n).padStart(2, '0'); }
+function dateKeyOf(dt) { return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`; }
+function mondayKeyFor(y, m, d) {
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() - ((dt.getDay() + 6) % 7));
+  return dateKeyOf(dt);
+}
+function weekKeyForDay(ym, day) { const [y, m] = ym.split('-').map(Number); return mondayKeyFor(y, m, day); }
+function currentWeekKey() { const t = nowInTZ(); return mondayKeyFor(t.year, t.month, t.date); }
+
+function buildResourceSnapshot() {
   const snap = {};
   resources.forEach(res => {
     snap[res.name] = {
@@ -1020,14 +1034,90 @@ function stampMonthSnapshot(ym) {
       offCustom:  res.offCustom  || '',
     };
   });
-  allData[ym]._snapshot = snap;
+  return snap;
+}
+function getWeekSnap(mk) { return ((allData[mk.slice(0, 7)] || {})._weekSnaps || {})[mk] || null; }
+function setWeekSnap(mk, snap) {
+  const ym = mk.slice(0, 7);
+  if (!allData[ym]) allData[ym] = {};
+  if (!allData[ym]._weekSnaps) allData[ym]._weekSnaps = {};
+  allData[ym]._weekSnaps[mk] = snap;
 }
 
-// Get the resource list for a given month — uses snapshot if available, else live
-function getMonthResources(ym) {
-  const snap = (allData[ym] || {})._snapshot;
-  if (!snap || Object.keys(snap).length === 0) return loadResources();
+// Called after every resource/shift edit: re-stamp the current week, let future weeks follow live data.
+// Past weeks are never touched.
+function restampFromCurrentWeek() {
+  const cur = currentWeekKey();
+  setWeekSnap(cur, buildResourceSnapshot());
+  Object.keys(allData).forEach(ym => {
+    const ws = allData[ym]._weekSnaps;
+    if (ws) Object.keys(ws).forEach(mk => { if (mk > cur) delete ws[mk]; });
+  });
+}
+
+// Make sure every week from the earliest recorded month up to the current week has a snapshot.
+// Missing past weeks inherit the legacy monthly snapshot (or the live list). Must run BEFORE edits.
+function ensureWeekSnapshots() {
+  // Only months with real data/legacy snapshots count — a month holding just _weekSnaps (the Monday
+  // of a week that spills over from the previous month) must not push the start back each run.
+  const months = Object.keys(allData)
+    .filter(k => /^\d{4}-\d{2}$/.test(k) && Object.keys(allData[k]).some(x => x !== '_weekSnaps'))
+    .sort();
+  if (!months.length) return false;
+  const [fy, fm] = months[0].split('-').map(Number);
+  const cur = currentWeekKey();
+  const cursor = new Date(fy, fm - 1, 1);
+  cursor.setDate(cursor.getDate() - ((cursor.getDay() + 6) % 7));
+  let changed = false;
+  for (let guard = 0; guard < 600; guard++) {
+    const mk = dateKeyOf(cursor);
+    if (mk > cur) break;
+    if (!getWeekSnap(mk)) {
+      const legacy = (allData[mk.slice(0, 7)] || {})._snapshot;
+      setWeekSnap(mk, mk === cur || !legacy || !Object.keys(legacy).length
+        ? buildResourceSnapshot() : JSON.parse(JSON.stringify(legacy)));
+      changed = true;
+    }
+    cursor.setDate(cursor.getDate() + 7);
+  }
+  if (changed) {
+    const prev = _suppressSaveToast;
+    _suppressSaveToast = true;
+    saveData(allData);
+    _suppressSaveToast = prev;
+  }
+  return changed;
+}
+
+// Resource record for one resource on a given day (null if they weren't on the roster that week)
+function resOnDay(ym, day, name) {
+  const mk = weekKeyForDay(ym, day);
+  if (mk >= currentWeekKey()) return resources.find(r => r.name === name) || null;
+  const snap = getWeekSnap(mk);
+  if (snap) return snap[name] ? { name, ...snap[name] } : null;
+  const legacy = (allData[ym] || {})._snapshot;
+  if (legacy && Object.keys(legacy).length) return legacy[name] ? { name, ...legacy[name] } : null;
+  return resources.find(r => r.name === name) || null;
+}
+
+// Resource list for a given day — current/future weeks use the live list, past weeks their snapshot
+function resForDay(ym, day) {
+  const mk = weekKeyForDay(ym, day);
+  if (mk >= currentWeekKey()) return resources;
+  const snap = getWeekSnap(mk) || (allData[ym] || {})._snapshot;
+  if (!snap || Object.keys(snap).length === 0) return resources;
   return Object.entries(snap).map(([name, s]) => ({ name, ...s }));
+}
+
+// Everyone who was on the roster at any point in the month (latest attributes win)
+function getMonthResources(ym) {
+  const byName = new Map();
+  const days = daysInMonth(ym);
+  for (let d = 1; d <= days; d++) resForDay(ym, d).forEach(r => byName.set(r.name, r));
+  // keep the live column order; removed resources (history only) go at the end
+  const ordered = resources.filter(r => byName.has(r.name)).map(r => byName.get(r.name));
+  byName.forEach((r, name) => { if (!resources.some(x => x.name === name)) ordered.push(r); });
+  return ordered;
 }
 
 // ── Timezone ─────────────────────────────────────────────────────
@@ -1546,7 +1636,10 @@ function filteredResources() {
     return type === 'text' ? r.value.trim() !== '' : r.value !== '';
   });
 
-  return resources.filter(r => {
+  // Grid columns = everyone on the roster at any point in the viewed month (keeps removed resources' history)
+  const ym = document.getElementById('monthPicker').value;
+  const base = ym ? getMonthResources(ym) : resources;
+  return base.filter(r => {
     if (quickVal && !r.name.toLowerCase().includes(quickVal)) return false;
     return activeRows.length === 0 || activeRows.some(row => evalFilterRow(row, r));
   });
@@ -1572,7 +1665,6 @@ function setCell(day, resName, field, val) {
   const ym = currentMonth();
   getMonthData()[key] = val;
   _localDataChanges.add(`${ym}|${key}`);
-  stampMonthSnapshot(ym);
   saveData(allData);
   showSavedToast();
   autoSyncPushIfEnabled();
@@ -1687,7 +1779,7 @@ function getDayInfo(ym, day) {
 
 // ── Shared resData builder ────────────────────────────────────────
 function buildResData(day, dayName, ym) {
-  return resources.map(res => {
+  return resForDay(ym || currentMonth(), day).map(res => {
     const isOff = isOffDay(res, dayName);
     const status = (ym ? getCellForMonth(ym, day, res.name, 'status') : getCell(day, res.name, 'status')).trim().toUpperCase();
     const start = convertShiftHour(parseTime(res.shiftStart), res.tz);
@@ -2128,7 +2220,7 @@ function removeShiftConfig(i) {
   });
   if (resourcesChanged) {
     saveResources(resources);
-    Object.keys(allData).forEach(ym => stampMonthSnapshot(ym));
+    restampFromCurrentWeek();
     saveData(allData);
   }
   renderResourcePanel();
@@ -2224,7 +2316,7 @@ function saveEditShiftConfig() {
     }
   });
   saveResources(resources);
-  Object.keys(allData).forEach(ym => stampMonthSnapshot(ym));
+  restampFromCurrentWeek();
   saveData(allData);
   closeEditShiftModal();
   renderResourcePanel();
@@ -2644,7 +2736,7 @@ function renderGrid() {
     if (ri % 2 !== 0) th.style.background = '#1e4870';
     const shiftStr = formatShiftInViewTZ(res);
     th.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:5px">
-      <div><span>${res.name}</span>${shiftStr ? `<br><span style="font-size:10px;font-weight:normal;color:#aed6f1">⏰ ${shiftStr}</span>` : ''}</div>
+      <div><span>${res.name}</span>${resources.some(r => r.name === res.name) ? '' : '<span title="No longer on the roster — history only" style="font-size:10px;font-weight:normal;color:#f5b7b1"> · removed</span>'}${shiftStr ? `<br><span style="font-size:10px;font-weight:normal;color:#aed6f1">⏰ ${shiftStr}</span>` : ''}</div>
       ${res.location ? `<button title="Apply holidays for ${res.location}" onclick="applyLocationHolidays('${res.name.replace(/'/g,"\\'")}','${res.location.replace(/'/g,"\\'")}');event.stopPropagation()" style="background:#a8dadc;border:none;border-radius:3px;cursor:pointer;font-size:11px;padding:1px 4px;color:#1a6e72;line-height:1;flex-shrink:0">🏖</button>` : ''}
     </div>`;
     trTitle.appendChild(th);
@@ -2679,7 +2771,8 @@ function renderGrid() {
     const tr = document.createElement('tr');
 
     // Check if ALL visible resources are off today
-    const allOff = visibleResources.every(r => isOffDay(r, dayName));
+    const dayRes = new Map(resForDay(ym, day).map(r => [r.name, r]));
+    const allOff = visibleResources.every(r => { const rr = dayRes.get(r.name); return !rr || isOffDay(rr, dayName); });
     if (allOff) tr.className = 'is-off';
 
     const isToday = day === todayDay;
@@ -2718,12 +2811,21 @@ function renderGrid() {
 
     // Per-resource cells (status only) — only for visible resources
     visibleResources.forEach((res, ri) => {
-      const isOff = isOffDay(res, dayName);
+      const rr = dayRes.get(res.name);   // roster entry for that week (history)
+      const isOff = !rr || isOffDay(rr, dayName);
       const tint = ri % 2 === 0 ? 'res-odd' : 'res-even';
       const td = document.createElement('td');
       td.className = `col-status res-first ${tint}`;
 
-      if (isOff) {
+      if (!rr) {
+        td.className += ' auto-off';
+        td.title = 'Not on the roster this week';
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.value = '—';
+        inp.readOnly = true;
+        td.appendChild(inp);
+      } else if (isOff) {
         td.className += ' auto-off';
         const inp = document.createElement('input');
         inp.type = 'text';
@@ -3514,7 +3616,7 @@ function removeResource(i) {
   // Re-stamp the snapshot for every month so the deleted resource
   // is removed from month views (otherwise getMonthResources() still
   // returns the stale snapshot entry and the resource reappears).
-  Object.keys(allData).forEach(ym => stampMonthSnapshot(ym));
+  restampFromCurrentWeek();
   saveData(allData);
   renderChips();
   scheduleRender();
@@ -3718,6 +3820,10 @@ function saveEditResource() {
         }
       }
       Object.assign(monthData, updates);
+      // keep historical weekly/monthly snapshots in step with the new name
+      [monthData._snapshot, ...Object.values(monthData._weekSnaps || {})].forEach(sn => {
+        if (sn && sn[oldName]) { sn[newName] = sn[oldName]; delete sn[oldName]; }
+      });
     }
     saveData(data);
     allData = data;
@@ -3726,7 +3832,7 @@ function saveEditResource() {
   saveResources(resources);
   // Re-stamp snapshots so edits (name, shift, TZ, days off) are reflected
   // in getMonthResources() for all months that already have a snapshot.
-  Object.keys(allData).forEach(ym => stampMonthSnapshot(ym));
+  restampFromCurrentWeek();
   saveData(allData);
   closeEditModal();
   renderChips();
@@ -3795,8 +3901,26 @@ function openManageModal(tab) {
   locations    = loadLocations();
   shiftConfigs = loadShiftConfigs();
   document.getElementById('manageOverlay').classList.add('open');
+  updateManageHistoryBanner();
   renderResourcePanel();
   switchManageTab(_manageActiveTab, null);
+}
+
+// Manage Resources always edits the current roster — warn when a past month is on screen
+function updateManageHistoryBanner() {
+  const el = document.getElementById('manageHistoryBanner');
+  if (!el) return;
+  const viewed = currentMonth();
+  const t = nowInTZ();
+  const curYM = `${t.year}-${String(t.month).padStart(2, '0')}`;
+  if (viewed && viewed < curYM) {
+    const [vy, vm] = viewed.split('-').map(Number);
+    const label = new Date(vy, vm - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
+    el.textContent = `ℹ Showing the current roster. Edits apply from this week onward and do not change ${label} (history is kept per week).`;
+    el.style.display = 'block';
+  } else {
+    el.style.display = 'none';
+  }
 }
 
 function closeManageModal() {
@@ -3873,16 +3997,26 @@ function importData(event) {
       const payload = JSON.parse(e.target.result);
       if (payload.version !== 1) { alert('Unrecognised file format.'); return; }
       if (!confirm(`Import data from "${file.name}"?\n\nThis will REPLACE all current resources, shift configs, and status data.`)) return;
+      // Imported data is authoritative: keep auto-push/auto-pull from merging old cloud data over it
+      clearTimeout(_syncPushDebounce);
+      _suppressSaveToast = true;
       saveResources(payload.resources   || []);
       saveShiftConfigs(payload.shiftConfigs || []);
       saveLocations(payload.locations || []);
       saveHolidays(payload.holidays || {});
       saveData(payload.data || {});
+      _suppressSaveToast = false;
       resources    = loadResources();
       shiftConfigs = loadShiftConfigs();
       locations    = loadLocations();
       holidays     = loadHolidays();
       allData      = loadData();
+      _localDataChanges.clear();
+      ensureWeekSnapshots();
+      if (localStorage.getItem(LS_SYNC_URL)) {
+        localStorage.setItem(LS_PENDING_REPLACE, '1');
+        setSyncStatus('Imported data is local only — click ⬆ Push now to replace the cloud copy. Auto-sync is paused until then.', '#b9770e');
+      }
       // Reset month picker to first month with data, or today
       const months = Object.keys(payload.data || {}).sort();
       if (months.length) {
@@ -3890,7 +4024,7 @@ function importData(event) {
       }
       renderChips();
       scheduleRender();
-      alert('Import successful!');
+      alert('Import successful!' + (localStorage.getItem(LS_PENDING_REPLACE) === '1' ? '\n\nClick ⬆ Push now in Cloud Sync to replace the cloud copy. Auto-push and auto-pull stay paused until you do.' : ''));
     } catch {
       alert('Failed to parse file. Make sure it is a valid export JSON.');
     }
@@ -3901,6 +4035,9 @@ function importData(event) {
 
 // ── Google Sheets Sync ───────────────────────────────────────────
 const LS_SYNC_URL = 'sct_sync_url';
+// Set after Import Data: local data is authoritative and must REPLACE the cloud copy.
+// While set, auto-push and auto-pull are paused so neither can merge old cloud data over the import.
+const LS_PENDING_REPLACE = 'sct_pending_replace';
 
 const GAS_SCRIPT = `// Shift Coverage Tracker — Google Apps Script
 // Paste this in Extensions > Apps Script, then deploy as Web App
@@ -3908,9 +4045,14 @@ const GAS_SCRIPT = `// Shift Coverage Tracker — Google Apps Script
 
 const SHEET_NAME = 'SyncData';
 
+// A single Sheets cell holds at most 50,000 characters, so the JSON is split across column A rows.
+const CHUNK = 40000;
+
 function doGet(e) {
   const sheet = getSheet();
-  const val = sheet.getRange(1, 1).getValue();
+  const last = sheet.getLastRow();
+  const rows = last > 0 ? sheet.getRange(1, 1, last, 1).getValues() : [];
+  const val = rows.map(r => r[0]).join('');
   const data = val ? JSON.parse(val) : {};
   return ContentService
     .createTextOutput(JSON.stringify({ ok: true, data }))
@@ -3920,7 +4062,11 @@ function doGet(e) {
 function doPost(e) {
   const sheet = getSheet();
   const payload = JSON.parse(e.postData.contents);
-  sheet.getRange(1, 1).setValue(JSON.stringify(payload));
+  const json = JSON.stringify(payload);
+  const chunks = [];
+  for (let i = 0; i < json.length; i += CHUNK) chunks.push([json.slice(i, i + CHUNK)]);
+  sheet.getRange(1, 1, Math.max(sheet.getLastRow(), 1), 1).clearContent();
+  sheet.getRange(1, 1, chunks.length, 1).setValues(chunks);
   sheet.getRange(1, 2).setValue(new Date().toISOString());
   return ContentService
     .createTextOutput(JSON.stringify({ ok: true }))
@@ -3966,6 +4112,10 @@ async function syncPullSilent() {
   const url = localStorage.getItem(LS_SYNC_URL);
   if (!url) return;
   if (_isEditing) return;
+  if (localStorage.getItem(LS_PENDING_REPLACE) === '1') { // don't overwrite imported data
+    setSyncStatus('Pull paused — imported data is waiting for ⬆ Push now.', '#b9770e');
+    return;
+  }
   try {
     const res = await fetch(url);
     const json = await res.json();
@@ -3983,6 +4133,7 @@ async function syncPullSilent() {
     locations    = loadLocations();
     holidays     = loadHolidays();
     allData      = loadData();
+    ensureWeekSnapshots();
     _localDataChanges.clear();
     renderChips(); scheduleRender();
     setSyncStatus('✓ Auto-pulled at ' + new Date().toLocaleTimeString(), '#27ae60');
@@ -3997,6 +4148,7 @@ const _localDataChanges = new Set();
 function autoSyncPushIfEnabled() {
   if (!localStorage.getItem(LS_SYNC_URL)) return;
   if (_suppressSaveToast) return; // skip during incoming sync pull
+  if (localStorage.getItem(LS_PENDING_REPLACE) === '1') return; // imported data waits for a manual Push now
   clearTimeout(_syncPushDebounce);
   _syncPushDebounce = setTimeout(() => syncPushSilent(), 2000);
 }
@@ -4004,7 +4156,7 @@ function autoSyncPushIfEnabled() {
 // Push without UI feedback noise — pull first, merge local changes on top, then push
 async function syncPushSilent() {
   const url = localStorage.getItem(LS_SYNC_URL);
-  if (!url) return;
+  if (!url) return false;
   try {
     // Step 1: pull current server state
     let serverData = {};
@@ -4038,6 +4190,10 @@ async function syncPushSilent() {
         if (!mergedData[ym]) mergedData[ym] = {};
         mergedData[ym]._snapshot = allData[ym]._snapshot;
       }
+      if (allData[ym]._weekSnaps) {
+        if (!mergedData[ym]) mergedData[ym] = {};
+        mergedData[ym]._weekSnaps = { ...(mergedData[ym]._weekSnaps || {}), ...allData[ym]._weekSnaps };
+      }
     });
 
     // Step 3: push merged result (config arrays use local globals — last-writer-wins for config)
@@ -4052,18 +4208,18 @@ async function syncPushSilent() {
     };
     const pushRes = await fetch(url, { method: 'POST', body: JSON.stringify(payload) });
     const pushJson = await pushRes.json();
-    if (pushJson.ok) {
-      // Update local data to merged state so next push has accurate baseline
-      _suppressSaveToast = true;
-      saveData(mergedData);
-      allData = mergedData;
-      _suppressSaveToast = false;
-      _localDataChanges.clear();
-      renderLiveBar();
-      setSyncStatus('✓ Auto-pushed at ' + new Date().toLocaleTimeString(), '#27ae60');
-      showSyncedToast('✔ Successfully synced');
-    }
-  } catch { /* silent fail */ }
+    if (!pushJson.ok) throw new Error(pushJson.error || JSON.stringify(pushJson));
+
+    // Update local data to merged state so next push has accurate baseline
+    _suppressSaveToast = true;
+    saveData(mergedData);
+    allData = mergedData;
+    _suppressSaveToast = false;
+    _localDataChanges.clear();
+    renderLiveBar();
+    setSyncStatus('✓ Auto-pushed at ' + new Date().toLocaleTimeString(), '#27ae60');
+    showSyncedToast('✔ Successfully synced');
+  } catch { _suppressSaveToast = false; /* silent fail */ }
 }
 
 function toggleSyncPanel() {
@@ -4097,28 +4253,99 @@ function setSyncStatus(msg, color) {
   el.style.color = color || '#555';
 }
 
+// Count what a data blob contains (for the confirm dialog / status line)
+function summarizeSyncData(payload) {
+  const data = (payload && payload.data) || {};
+  let cells = 0, weeks = 0;
+  Object.values(data).forEach(md => {
+    Object.keys(md || {}).forEach(k => { if (!k.startsWith('_')) cells++; });
+    weeks += Object.keys((md && md._weekSnaps) || {}).length;
+  });
+  return { resources: ((payload && payload.resources) || []).length, months: Object.keys(data).length, cells, weeks };
+}
+
+function downloadJSON(obj, filename) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+}
+
+// Manual push: THIS device's data replaces the cloud copy (no merge).
+// Backs up the cloud copy first, then reads the server back to confirm it matches what was sent.
 async function syncPush() {
   const url = getSyncURL(); if (!url) return;
-  setSyncStatus('Pushing…', '#888');
-  const payload = {
-    version: 1,
-    pushedAt: new Date().toISOString(),
-    resources:    loadResources(),
-    shiftConfigs: loadShiftConfigs(),
-    locations:    loadLocations(),
-    holidays:     loadHolidays(),
-    data:         loadData(),
-  };
+  localStorage.setItem(LS_SYNC_URL, url);
+  const btn = document.getElementById('syncPushBtn');
+  if (btn) btn.disabled = true;
+  setSyncStatus('Preparing push…', '#888');
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    const json = await res.json();
-    if (json.ok) setSyncStatus('✓ Pushed successfully at ' + new Date().toLocaleTimeString(), '#27ae60');
-    else throw new Error(JSON.stringify(json));
+    // Commit a cell that is still being typed in (blur fires its change handler)
+    const active = document.activeElement;
+    if (active && active.dataset && active.dataset.field === 'status') active.blur();
+    clearTimeout(_cellSaveTimer);
+    clearTimeout(_syncPushDebounce);
+
+    // Bring weekly history up to date, then persist everything locally
+    _suppressSaveToast = true;
+    ensureWeekSnapshots();
+    restampFromCurrentWeek();
+    saveResources(resources);
+    saveShiftConfigs(shiftConfigs);
+    saveLocations(locations);
+    saveHolidays(holidays);
+    saveData(allData);
+    _suppressSaveToast = false;
+
+    // Current cloud copy (for the backup + confirmation)
+    let server = null;
+    try {
+      const j = await (await fetch(url)).json();
+      if (j.ok && j.data && j.data.version === 1) server = j.data;
+    } catch { /* unreachable or empty — the POST below will surface real errors */ }
+
+    const payload = {
+      version: 1,
+      pushedAt: new Date().toISOString(),
+      resources:    resources,
+      shiftConfigs: shiftConfigs,
+      locations:    locations,
+      holidays:     holidays,
+      data:         allData,
+    };
+    const mine = summarizeSyncData(payload), theirs = server ? summarizeSyncData(server) : null;
+    const fmt = x => `${x.resources} resources, ${x.months} months, ${x.cells} status cells, ${x.weeks} weekly snapshots`;
+    const msg = theirs
+      ? `Replace the cloud copy with the data on this device?\n\nCloud now:  ${fmt(theirs)}\nThis device: ${fmt(mine)}\n\nThe cloud copy will be downloaded as a backup first.`
+      : `Push this device's data to the cloud?\n\n${fmt(mine)}`;
+    if (!confirm(msg)) { setSyncStatus('Push cancelled.', '#888'); return; }
+
+    if (theirs) downloadJSON(server, `sct_cloud_backup_${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+
+    setSyncStatus('Pushing…', '#888');
+    const pushJson = await (await fetch(url, { method: 'POST', body: JSON.stringify(payload) })).json();
+    if (!pushJson.ok) throw new Error(pushJson.error || JSON.stringify(pushJson));
+
+    // Read back and verify the server holds exactly what we sent
+    const check = await (await fetch(url)).json();
+    if (!check.ok || !check.data || check.data.pushedAt !== payload.pushedAt) {
+      throw new Error('Server copy did not match what was pushed — it may have been truncated (re-deploy the Apps Script).');
+    }
+    const got = summarizeSyncData(check.data);
+    if (got.cells !== mine.cells || got.weeks !== mine.weeks || got.resources !== mine.resources) {
+      throw new Error(`Server copy is incomplete (${fmt(got)}).`);
+    }
+
+    localStorage.removeItem(LS_PENDING_REPLACE);
+    _localDataChanges.clear();
+    setSyncStatus(`✓ Pushed at ${new Date().toLocaleTimeString()} — ${fmt(mine)}`, '#27ae60');
+    showSyncedToast('✔ Successfully synced');
   } catch (err) {
     setSyncStatus('Push failed: ' + err.message, '#c0392b');
+  } finally {
+    _suppressSaveToast = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -4132,6 +4359,7 @@ async function syncPull() {
     const payload = json.data;
     if (!payload || payload.version !== 1) throw new Error('No data in sheet yet — push first.');
     if (!confirm(`Load data from Google Sheet?\nPushed at: ${payload.pushedAt || 'unknown'}\n\nThis will REPLACE your local data.`)) return;
+    localStorage.removeItem(LS_PENDING_REPLACE); // the cloud copy now wins
     _suppressSaveToast = true;
     saveResources(payload.resources || []);
     saveShiftConfigs(payload.shiftConfigs || []);
@@ -4140,6 +4368,7 @@ async function syncPull() {
     resources    = loadResources();
     shiftConfigs = loadShiftConfigs();
     allData      = loadData();
+    ensureWeekSnapshots();
     _localDataChanges.clear();
     const months = Object.keys(payload.data || {}).sort();
     if (months.length) document.getElementById('monthPicker').value = months[months.length - 1];
@@ -4671,6 +4900,7 @@ function startLiveBar() {
     const thisMinute = tzNow.hours * 60 + tzNow.minutes;
     if (thisMinute !== _liveBarLastMinute) {
       _liveBarLastMinute = thisMinute;
+      ensureWeekSnapshots(); // freezes the week that just ended when the week rolls over
       renderLiveBar();
     } else {
       updateLiveBarCountdowns();
@@ -4684,6 +4914,7 @@ function stopLiveBar() { clearInterval(_liveBarTimer); }
   const tzNow = nowInTZ();
   const ym = `${tzNow.year}-${String(tzNow.month).padStart(2,'0')}`;
   document.getElementById('monthPicker').value = ym;
+  ensureWeekSnapshots(); // backfill weekly history before anything can edit the roster
   renderChips();
   renderGrid();
   startLiveBar(); // startLiveBar calls renderLiveBar + updateHeaderClock internally
@@ -4913,12 +5144,13 @@ function buildYearlyView() {
     const m = mi + 1;
     const ym = `${y}-${String(m).padStart(2,'0')}`;
     const days = daysInMonth(ym);
-    const monthRes = getMonthResources(ym);
-    let totalAvail = 0, totalSched = 0, workDays = 0;
+    let totalAvail = 0, totalSched = 0, workDays = 0, maxRoster = 0;
     for (let day = 1; day <= days; day++) {
       const { dayName } = getDayInfo(ym, day);
       let dayHasResource = false;
-      monthRes.forEach(res => {
+      const dayRoster = resForDay(ym, day);
+      maxRoster = Math.max(maxRoster, dayRoster.length);
+      dayRoster.forEach(res => {
         if (isOffDay(res, dayName)) return;
         totalSched++;
         dayHasResource = true;
@@ -4933,7 +5165,7 @@ function buildYearlyView() {
     const isThisMonth = m === todayMonth;
     const wdiv = workDays || 1;
     const dispAvail = workDays > 0 ? Math.round(totalAvail / wdiv) : 0;
-    const dispTotal = monthRes.length;
+    const dispTotal = maxRoster;
     return {
       pct,
       available: dispAvail,
@@ -4977,7 +5209,8 @@ function buildYearlyView() {
       let avail = 0, workSched = 0;
       for (let day = 1; day <= days; day++) {
         const { dayName } = getDayInfo(ym, day);
-        if (isOffDay(res, dayName)) continue;
+        const rr = resOnDay(ym, day, res.name);
+        if (!rr || isOffDay(rr, dayName)) continue;
         workSched++;
         const status = getCellForMonth(ym, day, res.name, 'status').trim().toUpperCase();
         if (status === '') avail += 1;
@@ -5061,7 +5294,8 @@ function buildResTable(dayData) {
     let presentDays = 0, halfDays = 0, absentDays = 0, holDays = 0, workSched = 0;
     dayData.forEach(({ day }) => {
       const { dayName } = getDayInfo(ym, day);
-      if (isOffDay(res, dayName)) return;
+      const rr = resOnDay(ym, day, res.name);
+      if (!rr || isOffDay(rr, dayName)) return;
       workSched++;
       const status = getCellForMonth(ym, day, res.name, 'status').trim().toUpperCase();
       if (status === 'HOL') holDays++;
@@ -5183,7 +5417,7 @@ function buildWeeklyView() {
     // Display as avg available per working day / total resources
     const workDayCount = work.length || 1;
     const dispAvail = work.length > 0 ? Math.round(totalAvail / workDayCount) : 0;
-    const dispTotal = getMonthResources(_trendYM).length;
+    const dispTotal = resForDay(_trendYM, w.days[0].day).length;
     const hasToday = w.days.some(d => d.day === todayDay);
     const rangeLabel = `${w.start}–${w.end}`;
     return {
@@ -5206,7 +5440,8 @@ function buildWeeklyView() {
       let present = 0, half = 0, workSched = 0;
       w.days.forEach(({ day }) => {
         const { dayName } = getDayInfo(ym, day);
-        if (isOffDay(res, dayName)) return;
+        const rr = resOnDay(ym, day, res.name);
+        if (!rr || isOffDay(rr, dayName)) return;
         workSched++;
         const status = getCell(day, res.name, 'status').trim().toUpperCase();
         if (status === '') present++;
@@ -5248,8 +5483,7 @@ function buildDailyView() {
   const curHour = isToday ? tzNow.hours : -1;
 
   // Build res data for this specific ym (may differ from currentMonth)
-  const monthRes = getMonthResources(ym);
-  const resData = monthRes.map(res => {
+  const resData = resForDay(ym, day).map(res => {
     const isOff = isOffDay(res, dayName);
     const status = getCellForMonth(ym, day, res.name, 'status').trim().toUpperCase();
     const start = convertShiftHour(parseTime(res.shiftStart), res.tz);
@@ -5596,6 +5830,7 @@ document.getElementById('trendOverlay').addEventListener('click', function(e) {
         <a onclick="hmScroll('hm-shifts')">⏰ Shifts</a>
         <a onclick="hmScroll('hm-locations')">📍 Locations</a>
         <a onclick="hmScroll('hm-holidays')">🚩 Holidays</a>
+        <a onclick="hmScroll('hm-data')">💾 Export &amp; Import</a>
         <a onclick="hmScroll('hm-sync')">☁ Cloud Sync</a>
         <a onclick="hmScroll('hm-report')">📈 Coverage Report</a>
       </nav>
@@ -5697,7 +5932,7 @@ document.getElementById('trendOverlay').addEventListener('click', function(e) {
             <li>The <strong>Preview TZ</strong> section in both Add and Edit Shift shows a per-work-day table of converted times in any chosen timezone, with day offset labels (e.g. +1d, -1d) when the shift crosses midnight.</li>
             <li>Assign a shift to a resource via the <strong>Shift Preset</strong> dropdown when adding or editing a resource — this locks the resource's work days to the shift's pattern.</li>
             <li>Shift times appear in the main grid header and day view, converted to the selected view timezone.</li>
-            <li>Editing a shift automatically updates all resources assigned to it and re-stamps historical snapshots.</li>
+            <li>Editing a shift automatically updates all resources assigned to it and re-stamps the <strong>current week's</strong> snapshot. Past weeks are never changed.</li>
             <li>Newly added or edited shifts are <strong>highlighted and scrolled into view</strong> in the shift list after saving.</li>
             <li>Click ✏️ to edit a shift or ✕ to remove it. Removing a shift unlinks any resources that referenced it.</li>
           </ul>
@@ -5725,12 +5960,27 @@ document.getElementById('trendOverlay').addEventListener('click', function(e) {
           </ul>
         </div>
 
+        <div class="hm-section" id="hm-data">
+          <h4>💾 Export &amp; Import</h4>
+          <ul>
+            <li><strong>Export CSV</strong> downloads the viewed month's grid for reporting. It cannot be imported back.</li>
+            <li><strong>⬇ Export Data</strong> downloads a JSON file with resources, shifts, locations, holidays, every month's status cells and the weekly history.</li>
+            <li><strong>⬆ Import Data</strong> loads a JSON file and <strong>replaces everything</strong> on this device. The file must have <code>"version": 1</code>. Status cells are stored as <code>"&lt;day&gt;_&lt;resource&gt;_status": "&lt;code&gt;"</code>; missing weekly snapshots are rebuilt automatically.</li>
+            <li>Import loads the file as it is — it does <strong>not</strong> fix case, typos, duplicates or orphaned cells. Use uppercase status codes (<code>PN1</code>, <code>PN2</code>, <code>PTO</code>, <code>PTO1</code>, <code>PTO2</code>, <code>HOL</code>); any other code counts as a full-day absence.</li>
+            <li>With Cloud Sync set up, imported data stays local until you click <strong>⬆ Push now</strong>; auto-push and auto-pull are paused in the meantime.</li>
+            <li>Export before importing if you want to keep a copy of the current data.</li>
+          </ul>
+        </div>
+
         <div class="hm-section" id="hm-sync">
           <h4>☁ Cloud Sync</h4>
           <ul>
             <li>Click <strong>☁ Cloud Sync</strong> in the toolbar to configure the sync URL (Google Apps Script web app URL).</li>
             <li>Once a URL is set, data is <strong>automatically pushed</strong> 2 seconds after every change (debounced).</li>
             <li>Push uses a <strong>pull-before-push merge</strong> — it fetches the server state first, overlays only your local changes, then pushes — safe for multiple users editing different cells simultaneously.</li>
+            <li>Click <strong>⬆ Push now</strong> (in the Cloud Sync panel) to save <strong>this device's data to the cloud</strong>. Unlike auto-push it does <strong>not merge</strong> — it replaces the cloud copy, so imports, deleted cells and cleaned-up data all reach the cloud. It first saves any cell you are typing and updates the weekly history, shows what the cloud holds versus this device, <strong>downloads the cloud copy as a backup</strong>, pushes, then reads the server back to verify it matches. The status line shows the resources, months, status cells and weekly snapshots saved.</li>
+            <li>After <strong>⬆ Import Data</strong>, auto-push and auto-pull are <strong>paused</strong> so old cloud data can't be merged over your import. Click <strong>⬆ Push now</strong> to replace the cloud copy (or <strong>Pull now</strong> to take the cloud copy instead).</li>
+            <li>The Apps Script stores data in <strong>chunks</strong> across rows (a Sheets cell is limited to 50,000 characters, which weekly history can exceed). <strong>Re-copy and re-deploy the script</strong> (📋 Copy Apps Script → paste → Deploy → Manage deployments → New version) if pushes fail with a size error.</li>
             <li>Click <strong>⟳</strong> to manually pull the latest data from the server at any time.</li>
             <li>Enable <strong>Auto-pull</strong> to automatically pull on a set interval (e.g. every 60 seconds).</li>
             <li>Auto-pull is <strong>paused while editing</strong> a cell or while Manage Resources is open, to prevent overwriting in-progress edits.</li>
@@ -5750,7 +6000,11 @@ document.getElementById('trendOverlay').addEventListener('click', function(e) {
             <li>Bar colors use the same <strong>green → red gradient</strong>: ≥50% = green, sliding through yellow/orange to red at 0%.</li>
             <li>The <strong>resource table</strong> below the chart shows per-resource breakdown: present days, half days, absences, holidays, and overall availability %.</li>
             <li>The <strong>tabs and filter bar</strong> in the report modal are sticky — they remain visible while scrolling through the chart and table.</li>
-            <li>Historical months use a <strong>monthly snapshot</strong> of the resource list taken at the time of editing, so shift changes don't retroactively alter past reports.</li>
+            <li>History is kept as a <strong>weekly snapshot</strong> (Mon–Sun) of the resource list — shift, timezone, location and off days. A week is saved automatically as soon as it becomes the current week and is frozen once it ends, so shift changes never alter past weeks in the grid, day view or reports.</li>
+            <li>Editing or removing a resource or shift only affects the <strong>current week and future weeks</strong>. A resource who wasn't on the roster in a past week shows <strong>—</strong> in the grid for that week.</li>
+            <li>Existing monthly history is converted to weekly snapshots automatically the first time the page loads.</li>
+            <li>The main grid shows everyone who was on the roster at any point in the viewed month. Removed resources stay visible with a <strong>· removed</strong> tag so their history isn't lost.</li>
+            <li>Manage Resources always edits the <strong>current roster</strong>. When you open it while viewing a past month, a banner reminds you that edits won't change that month.</li>
           </ul>
         </div>
 
