@@ -97,6 +97,12 @@ th.col-dayname, td.col-dayname { width: 38px; text-align: center; }
 th.col-date, td.col-date { width: 78px; text-align: center; font-size: 11px; white-space: nowrap; }
 th.col-cov, td.col-cov { width: 66px; text-align: center; }
 
+/* Frozen left columns (#, Day, Date, Coverage) — `left` offsets set in applyGridHeaderTops() */
+td.col-day, td.col-dayname, td.col-date, td.col-cov { position: sticky; z-index: 5; background: #fff; }
+/* Needs higher specificity than `thead tr.row-title th` (z-index:10) so resource headers slide *under* the corner cells */
+thead tr.row-title th.col-day, thead tr.row-title th.col-dayname,
+thead tr.row-title th.col-date, thead tr.row-title th.col-cov { position: sticky; z-index: 12; }
+
 /* Resource status cols */
 th.col-status, td.col-status { width: 80px; text-align: center; }
 
@@ -1680,10 +1686,10 @@ function getDayInfo(ym, day) {
 }
 
 // ── Shared resData builder ────────────────────────────────────────
-function buildResData(day, dayName) {
+function buildResData(day, dayName, ym) {
   return resources.map(res => {
     const isOff = isOffDay(res, dayName);
-    const status = getCell(day, res.name, 'status').trim().toUpperCase();
+    const status = (ym ? getCellForMonth(ym, day, res.name, 'status') : getCell(day, res.name, 'status')).trim().toUpperCase();
     const start = convertShiftHour(parseTime(res.shiftStart), res.tz);
     const end   = convertShiftHour(parseTime(res.shiftEnd),   res.tz);
     let statusClass = 'off';
@@ -1698,6 +1704,14 @@ function buildResData(day, dayName) {
     }
     return { res, isOff, status, start, end, statusClass };
   });
+}
+
+// Resource data for the day after (y, m, day) — rolls over month/year boundaries
+function buildNextDayResData(y, m, day) {
+  const nd = new Date(y, m - 1, day + 1);
+  const ym = `${nd.getFullYear()}-${String(nd.getMonth() + 1).padStart(2, '0')}`;
+  const dayName = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][nd.getDay()];
+  return buildResData(nd.getDate(), dayName, ym);
 }
 
 // ── Shared per-hour coverage ──────────────────────────────────────
@@ -4262,6 +4276,21 @@ function applyGridHeaderTops() {
     row.querySelectorAll('th').forEach(th => { th.style.top = cumulative + 'px'; });
     cumulative += h;
   });
+
+  // Freeze #, Day, Date, Coverage horizontally (header cells + every body row)
+  const firstRow = document.querySelector('#gridContainer thead tr');
+  if (!firstRow) return;
+  const lefts = [];
+  let x = 0;
+  for (let i = 0; i < 4; i++) {
+    const th = firstRow.cells[i];
+    lefts.push(x);
+    x += th.offsetWidth;
+  }
+  for (let i = 0; i < 4; i++) firstRow.cells[i].style.left = lefts[i] + 'px';
+  document.querySelectorAll('#gridContainer tbody tr').forEach(tr => {
+    for (let i = 0; i < 4; i++) if (tr.cells[i]) tr.cells[i].style.left = lefts[i] + 'px';
+  });
 }
 
 window.addEventListener('resize', updateStickyTops);
@@ -4293,6 +4322,9 @@ function renderLiveBar() {
   const nowFrac = curH + curMin / 60 + curSec / 3600; // current time as fractional hour
 
   const todayResData = buildResData(day, dayName);
+  const tomorrowResData = buildNextDayResData(y, m, day);
+  // Hours >= 24 belong to tomorrow (window wraps past midnight)
+  const dataForHour = h => h < 24 ? todayResData : tomorrowResData;
 
   function formatRemaining(secs) {
     if (secs <= 0) return '';
@@ -4315,7 +4347,7 @@ function renderLiveBar() {
   }
 
   function liveCoverage(h) {
-    const raw = computeHourCoverage(h, todayResData);
+    const raw = computeHourCoverage(h % 24, dataForHour(h));
     return raw === null ? null : Math.round(raw * 100);
   }
 
@@ -4368,9 +4400,9 @@ function renderLiveBar() {
   function next4ResInfo(hStart, hEnd) {
     const seen = new Map();
     for (let h = hStart; h <= hEnd; h++) {
-      todayResData.forEach(d => {
+      dataForHour(h).forEach(d => {
         if (seen.has(d.res.name)) return;
-        if (!isAvailableAt(d, h)) return;
+        if (!isAvailableAt(d, h % 24)) return;
         let tag = '';
         const inShiftNow = inShift(nowFrac, d.start, d.end);
         if (inShiftNow) {
@@ -4385,6 +4417,10 @@ function renderLiveBar() {
       });
     }
     return [...seen.entries()].map(([name, tag]) => ({ name, tag }));
+  }
+
+  function fmtNames(infos) {
+    return infos.map(r => r.tag ? `${r.name} (${r.tag})` : r.name);
   }
 
   function pctClass(p) {
@@ -4417,7 +4453,7 @@ function renderLiveBar() {
 
   // Box 2: next 4 hours from now
   const next4Start = curH + 1;
-  const next4End   = Math.min(curH + 4, 23);
+  const next4End   = curH + 4; // may exceed 23 → wraps into tomorrow
   const next4Pcts  = [];
   for (let h = next4Start; h <= next4End; h++) {
     const p = liveCoverage(h);
@@ -4426,10 +4462,9 @@ function renderLiveBar() {
   const next4Avg = next4Pcts.length
     ? Math.round(next4Pcts.reduce((a, b) => a + b, 0) / next4Pcts.length)
     : null;
-  const next4TimeStr = next4Start <= next4End
-    ? `${String(next4Start).padStart(2,'0')}:00 – ${String(next4End + 1).padStart(2,'0')}:00`
-    : 'No upcoming hours';
-  const next4Names = next4Start <= next4End ? next4ResInfo(next4Start, next4End).map(r => r.name) : [];
+  const p2 = n => String(n % 24).padStart(2,'0');
+  const next4TimeStr = `${p2(next4Start)}:00 – ${p2(next4End + 1)}:00` + (next4End + 1 > 24 ? ' (+1 day)' : '');
+  const next4Names = fmtNames(next4ResInfo(next4Start, next4End));
   html += makeBox('Next 4 hours', next4TimeStr, next4Avg, next4Names, next4Start, next4End, 'liveBox2');
 
   bar.innerHTML = html;
@@ -4465,7 +4500,11 @@ function openLiveDetail(hStart, hEnd, label, timeStr) {
   const day     = tzNow.date;
   const dayName = getDayInfo(ym, day).dayName;
   const resData = buildResData(day, dayName);
+  const [cy, cm] = ym.split('-').map(Number);
+  const tomorrowByName = new Map(buildNextDayResData(cy, cm, day).map(d => [d.res.name, d]));
   const hours   = Array.from({ length: hEnd - hStart + 1 }, (_, i) => hStart + i);
+  // Hours >= 24 use tomorrow's off-day/status data
+  const dFor = (d, h) => h < 24 ? d : (tomorrowByName.get(d.res.name) || d);
   const nowFrac = tzNow.hours + tzNow.minutes / 60 + tzNow.seconds / 3600;
 
   function fmtRemaining(secs) {
@@ -4549,10 +4588,10 @@ function openLiveDetail(hStart, hEnd, label, timeStr) {
   }
 
   function isAvailableInRange(d) {
-    if (d.isOff || d.start === null || d.end === null) return false;
-    // Must be currently in shift — no "starts in X" entries
-    if (!inShift(nowFrac, d.start, d.end)) return false;
-    return hours.some(h => blockClass(d, h) === 'present');
+    if (d.start === null || d.end === null) return false;
+    // Current-hour box: must be in shift now. Next-hours box also lists upcoming starters.
+    if (hStart === hEnd && !inShift(nowFrac, d.start, d.end)) return false;
+    return hours.some(h => blockClass(dFor(d, h), h % 24) === 'present');
   }
 
   // Group by shift — only resources that overlap the range AND are available
@@ -4560,8 +4599,7 @@ function openLiveDetail(hStart, hEnd, label, timeStr) {
   shiftConfigs.forEach(cfg => { groups[cfg.label] = { cfg, members: [] }; });
 
   resData.forEach(d => {
-    if (d.isOff) return;
-    if (!hours.some(h => inShift(h, d.start, d.end))) return; // no overlap
+    if (!hours.some(h => !dFor(d, h).isOff && inShift(h % 24, d.start, d.end))) return; // no overlap
     if (!isAvailableInRange(d)) return; // not available
     const grpKey = d.res.shiftLabel || '(No Shift)';
     if (!groups[grpKey]) groups[grpKey] = { cfg: null, members: [] };
@@ -4570,9 +4608,7 @@ function openLiveDetail(hStart, hEnd, label, timeStr) {
 
   const pad = n => String(n).padStart(2,'0');
   const viewSuffix = selectedTZ === 'Local (browser)' ? 'Local' : selectedTZ.split('/').pop().replace(/_/g, ' ');
-  const viewTimeStr = hStart === hEnd
-    ? `${pad(hStart)}:00 – ${pad(hStart + 1)}:00 ${viewSuffix}`
-    : `${pad(hStart)}:00 – ${pad(hEnd + 1)}:00 ${viewSuffix}`;
+  const viewTimeStr = `${pad(hStart % 24)}:00 – ${pad((hEnd + 1) % 24)}:00${hEnd + 1 > 24 ? ' (+1 day)' : ''} ${viewSuffix}`;
   let bodyHtml = ``;
 
   Object.entries(groups).forEach(([shiftLabel, grp]) => {
@@ -5583,6 +5619,7 @@ document.getElementById('trendOverlay').addEventListener('click', function(e) {
             <li>A <strong>🚩 flag icon</strong> appears on dates that are marked as holidays for any location.</li>
             <li>Click any <strong>resource name row</strong> to open the Day View for that day.</li>
             <li>The <strong>coverage % row</strong> at the bottom shows per-day availability percentage, color-coded green → red.</li>
+            <li>The <strong>header rows</strong> (resource names and shifts) and the <strong>#, Day, Date and Coverage columns</strong> are frozen — they stay visible while you scroll the grid vertically or horizontally.</li>
             <li>Use <strong>Quick Filter</strong> to search resources by name. Use <strong>⚙ Advanced Filter</strong> to filter by shift, location, or off-day pattern.</li>
           </ul>
         </div>
@@ -5628,7 +5665,9 @@ document.getElementById('trendOverlay').addEventListener('click', function(e) {
             <li>The two boxes at the top show <strong>current hour coverage</strong> and <strong>next 4 hours average</strong>, updated every minute and on every sync.</li>
             <li>The progress bar and percentage use a green → red gradient based on availability.</li>
             <li><strong>Click either box</strong> to open a popout showing available resources grouped by shift for that time window.</li>
-            <li>Only resources whose shift overlaps the time window and who are available are shown.</li>
+            <li>The <strong>Next 4 hours</strong> box covers the four full hours after the current hour. It <strong>continues past midnight</strong> into the next day (labelled <em>+1 day</em>), using tomorrow's off days and PN/PTO/HOL status.</li>
+            <li>Each name in the Next 4 hours box shows a tag: <em>starts in …</em> for resources who haven't started yet, or <em>… left</em> for those currently on shift.</li>
+            <li>Only resources whose shift overlaps the time window and who are available are shown. The Next 4 hours popout also lists resources who start later within the window; the current-hour popout lists only those on shift now.</li>
             <li>Times in the popout are displayed in the <strong>selected view timezone</strong>.</li>
           </ul>
         </div>
